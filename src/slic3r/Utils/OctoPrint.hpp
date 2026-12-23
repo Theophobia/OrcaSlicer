@@ -51,9 +51,12 @@ protected:
     std::string m_apikey;
     std::string m_cafile;
     bool        m_ssl_revoke_best_effort;
+    bool        m_is_kobra_s1; // needs the upload handling for its "Checking files" hang
 
     virtual void set_auth(Http &http) const;
     std::string make_url(const std::string &path) const;
+    // Stores the file through the Kobra S1's own upload address. Returns nothing when that does not apply.
+    boost::optional<bool> upload_to_kobra_s1(const PrintHostUpload& upload_data, const std::string& host, const ProgressFn& prorgess_fn, const ErrorFn& error_fn) const;
 
 #ifdef WIN32
     virtual bool test_with_resolved_ip(wxString& curl_msg) const;
