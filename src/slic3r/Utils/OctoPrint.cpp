@@ -133,6 +133,52 @@ std::string escape_path_by_element(const boost::filesystem::path& path)
     }
     return ret_val;
 }
+// The Anycubic Kobra S1 needs the file size up front, otherwise its screen can stay stuck on
+// "Checking files" after the upload.
+void add_file_length_header(Http& http, const boost::filesystem::path& path)
+{
+    boost::system::error_code ec;
+    const auto size = boost::filesystem::file_size(path, ec);
+    if (!ec)
+        http.header("X-File-Length", std::to_string(size));
+}
+
+// The Anycubic Kobra S1 in LAN mode answers the OctoPrint API, but a file sent that way can leave
+// its screen stuck on "Checking files". It reports its own upload address on port 18910.
+// Returns an empty string for any other kind of host.
+std::string anycubic_upload_url(const std::string& print_host)
+{
+    const std::string host = Http::get_host_from_url(print_host);
+    if (host.empty())
+        return {};
+
+    std::string url;
+    auto http = Http::get("http://" + host + ":18910/info");
+    http.timeout_connect(3)
+        .timeout_max(5)
+        .on_complete([&](std::string body, unsigned) {
+            try {
+                std::stringstream ss(body);
+                pt::ptree ptree;
+                pt::read_json(ss, ptree);
+                url = ptree.get<std::string>("fileUploadurl", "");
+            } catch (const std::exception&) {}
+        })
+        .perform_sync();
+
+    // Only follow an address that points back at the configured printer.
+    if (url.empty() || Http::get_host_from_url(url) != host)
+        return {};
+    return url;
+}
+
+std::string anycubic_filename(std::string name)
+{
+    for (char& c : name)
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || std::string("._ ()+-").find(c) != std::string::npos))
+            c = '_';
+    return name;
+}
 } //namespace
 
 
@@ -140,7 +186,8 @@ OctoPrint::OctoPrint(DynamicPrintConfig *config) :
     m_host(config->opt_string("print_host")),
     m_apikey(config->opt_string("printhost_apikey")),
     m_cafile(config->opt_string("printhost_cafile")),
-    m_ssl_revoke_best_effort(config->opt_bool("printhost_ssl_ignore_revoke"))
+    m_ssl_revoke_best_effort(config->opt_bool("printhost_ssl_ignore_revoke")),
+    m_is_kobra_s1(boost::algorithm::starts_with(config->opt_string("printer_model"), "Anycubic Kobra S1"))
 {}
 
 const char* OctoPrint::get_name() const { return "OctoPrint"; }
@@ -359,6 +406,9 @@ bool OctoPrint::upload_after_test_with_resolved_ip(PrintHostUpload upload_data, 
     std::string url = substitute_host(make_url("api/files/local"), resolved_addr.to_string());
     bool result = true;
 
+    if (const auto stored = upload_to_kobra_s1(upload_data, substitute_host(make_url(""), resolved_addr.to_string()), prorgess_fn, error_fn))
+        return *stored;
+
     info_fn(L"resolve", boost::nowide::widen(url));
 
     const std::string plateindex = upload_data.extended("plateindex");
@@ -379,6 +429,8 @@ bool OctoPrint::upload_after_test_with_resolved_ip(PrintHostUpload upload_data, 
     // https://www.rfc-editor.org/rfc/rfc7230#section-5.4
     http.header("Host", Http::get_host_header_value(m_host));
     set_auth(http);
+    if (m_is_kobra_s1)
+        add_file_length_header(http, upload_data.source_path);
     http.form_add("print", upload_data.post_action == PrintHostPostUploadAction::StartPrint ? "true" : "false")
         .form_add("path", upload_parent_path.string());     // XXX: slashes on windows ???
     //ORCA: gcode inside a .gcode.3mf is index-coded (Metadata/plate_<N>.gcode), so the upload names the
@@ -411,6 +463,58 @@ bool OctoPrint::upload_after_test_with_resolved_ip(PrintHostUpload upload_data, 
 }
 #endif //WIN32
 
+boost::optional<bool> OctoPrint::upload_to_kobra_s1(const PrintHostUpload& upload_data, const std::string& host, const ProgressFn& prorgess_fn, const ErrorFn& error_fn) const
+{
+    // "Upload and print" stays on the OctoPrint route: the printer's own address only stores the file.
+    if (!m_is_kobra_s1 || upload_data.post_action == PrintHostPostUploadAction::StartPrint)
+        return boost::none;
+
+    const std::string printer_url = anycubic_upload_url(host);
+    if (printer_url.empty())
+        return boost::none;
+
+    const std::string filename = anycubic_filename(upload_data.upload_path.filename().string());
+    const char* name = get_name();
+    bool        res  = true;
+    // The address carries a signature, so it is not logged.
+    BOOST_LOG_TRIVIAL(info) << boost::format("%1%: Uploading file %2% to the Anycubic upload address, filename: %3%") % name % upload_data.source_path % filename;
+
+    auto post = Http::post(printer_url);
+    add_file_length_header(post, upload_data.source_path);
+    post.form_add("filename", filename)
+        .form_add_file("gcode", upload_data.source_path, filename)
+        .on_complete([&](std::string body, unsigned status) {
+            int code = 0;
+            try {
+                std::stringstream ss(body);
+                pt::ptree ptree;
+                pt::read_json(ss, ptree);
+                code = ptree.get<int>("code", 0);
+            } catch (const std::exception&) {}
+            if (code == 200) {
+                BOOST_LOG_TRIVIAL(info) << name << ": The printer accepted the file";
+            } else {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: The printer refused the file, HTTP %2%, body: `%3%`") % name % status % body;
+                error_fn(format_error(body, "The printer refused the file", status));
+                res = false;
+            }
+        })
+        .on_error([&](std::string body, std::string error, unsigned status) {
+            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading file: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            error_fn(format_error(body, error, status));
+            res = false;
+        })
+        .on_progress([&](Http::Progress progress, bool& cancel) {
+            prorgess_fn(std::move(progress), cancel);
+            if (cancel) {
+                BOOST_LOG_TRIVIAL(info) << name << ": Upload canceled";
+                res = false;
+            }
+        })
+        .perform_sync();
+    return res;
+}
+
 bool OctoPrint::upload_inner_with_host(PrintHostUpload upload_data, ProgressFn prorgess_fn, ErrorFn error_fn, InfoFn info_fn) const
 {
     // If test fails, test_msg_or_host_ip contains the error message.
@@ -433,6 +537,9 @@ bool OctoPrint::upload_after_test_with_host(PrintHostUpload upload_data, Progres
 
     std::string url;
     bool res = true;
+
+    if (const auto stored = upload_to_kobra_s1(upload_data, m_host, prorgess_fn, error_fn))
+        return *stored;
 
 #ifdef WIN32
     // Workaround for Windows 10/11 mDNS resolve issue, where two mDNS resolves in succession fail.
@@ -478,6 +585,8 @@ bool OctoPrint::upload_after_test_with_host(PrintHostUpload upload_data, Progres
     http.header("Host", Http::get_host_header_value(m_host));
 #endif // _WIN32
     set_auth(http);
+    if (m_is_kobra_s1)
+        add_file_length_header(http, upload_data.source_path);
     http.form_add("print", upload_data.post_action == PrintHostPostUploadAction::StartPrint ? "true" : "false")
         .form_add("path", upload_parent_path.string());     // XXX: slashes on windows ???
     //ORCA: gcode inside a .gcode.3mf is index-coded (Metadata/plate_<N>.gcode), so the upload names the
